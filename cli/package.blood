@@ -1,0 +1,10 @@
+/// The command-line front end for sangue-kdl: canonical, check, and bench.
+Package {
+    name: "sangue_kdl.cli"
+    version: "0.1.0"
+    src: "."
+    entry: "sangue.kdl.cli.main"
+    deps: [Dep { name: "sangue_kdl" }]
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio]
+}

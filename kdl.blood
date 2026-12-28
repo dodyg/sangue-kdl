@@ -1,0 +1,218 @@
+/// KDL 2.0.0 document model, parser entry points, errors, and node counting.
+///
+/// The public AST is owned: strings and numbers are decoded into their canonical
+/// values and the tree has no references into the source text.
+namespace sangue.kdl
+
+/// Maximum children-block nesting depth accepted by the parser. Deeper input
+/// fails with a normal `ParseError` instead of exhausting the native stack.
+pub const MAX_NESTING: u64 = 1024
+
+/// Whether a [[Number]] is an integer or a floating-point number.
+@repr(u8)
+@derive(Copy,
+Eq,
+Show)
+pub enum NumberKind {
+    Integer
+    Float
+}
+
+/// A KDL number in canonical text form.
+///
+/// `text` is the canonical KDL spelling: integers are plain decimal (arbitrary
+/// precision, no leading zeros), floats keep their decimal mantissa with an
+/// uppercase `E` and an explicit exponent sign, and keyword numbers are
+/// `#inf`, `#-inf`, or `#nan`.
+@derive(Eq,
+Show)
+pub struct Number {
+    pub kind: NumberKind
+    pub text: str
+}
+
+/// A decoded KDL value: string, number, boolean, or null.
+@derive(Eq,
+Show)
+pub enum Value {
+    String(str)
+    Number(Number)
+    Boolean(bool)
+    Null
+}
+
+/// A [[Value]] with an optional type annotation, e.g. `(u8)10`.
+@derive(Eq,
+Show)
+pub struct TypedValue {
+    pub type_annotation: Option<str>
+    pub value: Value
+}
+
+/// A node property. `key` is the decoded key string; duplicate keys are
+/// resolved rightmost-wins and properties are kept sorted by key.
+@derive(Eq,
+Show)
+pub struct Property {
+    pub key: str
+    pub value: TypedValue
+}
+
+/// A KDL node: optional type annotation, name, ordered arguments, sorted
+/// unique properties, and child nodes.
+@derive(Eq,
+Show)
+pub struct Node {
+    pub type_annotation: Option<str>
+    pub name: str
+    pub arguments: Vec<TypedValue>
+    pub properties: Vec<Property>
+    pub children: Vec<Node>
+}
+
+/// A parsed KDL document: an ordered list of top-level nodes.
+@derive(Eq,
+Show)
+pub struct Document {
+    pub nodes: Vec<Node>
+}
+
+/// Classification of a [[ParseError]].
+@repr(u8)
+@derive(Copy,
+Eq,
+Show)
+pub enum ErrorKind {
+    InvalidUtf8
+    DisallowedCodePoint
+    Syntax
+    InvalidIdentifier
+    InvalidNumber
+    InvalidEscape
+    InvalidUnicodeEscape
+    UnterminatedString
+    UnterminatedBlockComment
+    UnterminatedChildren
+    UnexpectedEnd
+    InvalidMultilineString
+}
+
+/// A parse diagnostic with a 0-based byte `offset` and 1-based `line` and
+/// `column` (column counts Unicode scalars; `parse_bytes` reports byte columns
+/// for invalid UTF-8).
+@derive(Eq)
+pub struct ParseError {
+    pub kind: ErrorKind
+    pub offset: u64
+    pub line: u64
+    pub column: u64
+    pub message: str
+}
+
+impl std.Show for ParseError {
+    fn show(e: Self, mut s: str) {
+        s.push("line ")
+        s.push_u64(e.line)
+        s.push(", column ")
+        s.push_u64(e.column)
+        s.push(": ")
+        s.push(e.message)
+    }
+}
+
+/// Parses a KDL 2.0 document from UTF-8 text.
+pub fn parse(src: str) -> Document fails { ParseError } {
+    let toks = tokenize(src)?
+    parse_tokens(src, move toks)?
+}
+
+/// Parses a KDL 2.0 document from raw UTF-8 bytes. Invalid UTF-8 fails with
+/// `ErrorKind.InvalidUtf8` at the first malformed byte.
+pub fn parse_bytes(bytes: [u8]) -> Document fails { ParseError } {
+    let src: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail make_utf8_error(bytes, at)
+    }
+    parse(src)?
+}
+
+/// Total number of nodes in the tree, including nested children at every depth.
+pub fn node_count(doc: Document) -> u64 {
+    count_nodes(doc.nodes)
+}
+
+priv fn count_nodes(nodes: Vec<Node>) -> u64 {
+    let total: u64 = 0u64
+    for n in nodes {
+        total += 1u64
+        if n.children.len() > 0u64 {
+            total += count_nodes(n.children)
+        }
+    }
+    total
+}
+
+@cold
+priv fn make_error(src: str, kind: ErrorKind, offset: u64, move message: str) -> ParseError {
+    let (line, column) = line_col_at(src, offset)
+    ParseError { kind, offset, line, column, message }
+}
+
+@cold
+priv fn line_col_at(src: str, offset: u64) -> (u64, u64) {
+    let b: [u8] = src
+    let n: u64 = b.len
+    let lim: u64 = if offset > n { n } else { offset }
+    let i: u64 = 0u64
+    if n >= 3u64 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 {
+        i = 3u64
+    }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    while i < lim {
+        let nl: u64 = newline_len_at(b, i)
+        if nl > 0u64 {
+            line += 1u64
+            col = 1u64
+            i += nl
+            continue
+        }
+        i += utf8_width(b[i])
+        col += 1u64
+    }
+    (line, col)
+}
+
+@cold
+priv fn make_utf8_error(bytes: [u8], at: u64) -> ParseError {
+    let (line, column) = line_col_bytes(bytes, at)
+    ParseError {
+        kind: .InvalidUtf8,
+        offset: at,
+        line,
+        column,
+        message: "input is not valid UTF-8",
+    }
+}
+
+@cold
+priv fn line_col_bytes(b: [u8], offset: u64) -> (u64, u64) {
+    let n: u64 = b.len
+    let lim: u64 = if offset > n { n } else { offset }
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    while i < lim {
+        let nl: u64 = newline_len_at(b, i)
+        if nl > 0u64 {
+            line += 1u64
+            col = 1u64
+            i += nl
+            continue
+        }
+        i += 1u64
+        col += 1u64
+    }
+    (line, col)
+}

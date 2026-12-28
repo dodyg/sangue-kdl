@@ -1,0 +1,8 @@
+/// sangue_kdl: a complete, pure KDL 2.0 parser and canonical writer in Blood.
+/// The library has no host capabilities, no FFI, and no external dependencies.
+Package {
+    name: "sangue_kdl"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

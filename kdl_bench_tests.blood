@@ -1,0 +1,38 @@
+/// Micro-benchmarks for `blood bench`: parsing and full parse+canonical-write
+/// round trips over a representative KDL document (no file I/O; the CLI `bench`
+/// command covers big files).
+namespace sangue.kdl
+
+priv const BENCH_DOC: str = r#"package version=0.1.0 {
+    name "sangue-kdl"
+    description "A KDL 2.0 parser and canonical writer in Blood"
+    deps {
+        dep name=csv version="1.2.3" optional=#false
+        dep name=json version="4.5.6" optional=#true
+    }
+    features #true count=42 ratio=1.5e2
+}
+
+node "a b" 1 2 0x10 (type)3 key=value { child "text" }
+"#
+
+/// Parses BENCH_DOC repeatedly; returns the accumulated node count.
+pub fn bench_parse_medium(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let doc: Document = parse(BENCH_DOC) ?? Document { nodes: [] }
+        acc = acc.wrapping_add(node_count(doc))
+    }
+    acc
+}
+
+/// Parses and canonical-writes BENCH_DOC repeatedly; returns accumulated output bytes.
+pub fn bench_roundtrip_medium(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let doc: Document = parse(BENCH_DOC) ?? Document { nodes: [] }
+        let out: str = write(doc)
+        acc = acc.wrapping_add(out.len()).wrapping_add(node_count(doc))
+    }
+    acc
+}
