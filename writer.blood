@@ -1,0 +1,200 @@
+/// Phase 3: canonical KDL writer (4-space indent, args then sorted unique
+/// properties, normalized strings/identifiers/numbers, LF newlines).
+namespace sangue.kdl
+
+@inline
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    let d: u64 = 0u64
+    while d < depth {
+        out.push_str("    ")
+        d += 1u64
+    }
+}
+
+@inline(always)
+priv fn is_ascii_digit_scalar(cp: u32) -> bool {
+    cp >= 0x30u32 && cp <= 0x39u32
+}
+
+/// Whether `s` can be written as a bare KDL identifier string (and therefore
+/// also as a node name, property key, type annotation, or string value).
+pub fn is_valid_identifier(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len
+    if n == 0u64 { return false }
+    if s == "true" || s == "false" || s == "null" || s == "inf" || s == "-inf" || s == "nan" {
+        return false
+    }
+    let c0: u32 = 0u32
+    let c1: u32 = 0u32
+    let c2: u32 = 0u32
+    let have1: bool = false
+    let have2: bool = false
+    let idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        let cp: u32 = if c < 0x80u8 {
+            if !ascii_ident_byte(c) { return false }
+            c.to_u32()
+        } else {
+            let w: u64 = utf8_width(c)
+            if i + w > n { return false }
+            let scalar: u32 = decode_scalar(b, i)
+            if is_unicode_space_scalar(scalar) || is_newline_scalar(scalar) || is_disallowed_scalar(scalar) {
+                return false
+            }
+            scalar
+        }
+        if idx == 0u64 { c0 = cp }
+        else if idx == 1u64 { c1 = cp; have1 = true }
+        else if idx == 2u64 { c2 = cp; have2 = true }
+        idx += 1u64
+        i += utf8_width(c)
+    }
+    if is_ascii_digit_scalar(c0) { return false }
+    if c0 == 0x2Bu32 || c0 == 0x2Du32 {
+        if have1 && is_ascii_digit_scalar(c1) { return false }
+        if have1 && c1 == 0x2Eu32 && have2 && is_ascii_digit_scalar(c2) { return false }
+    } else if c0 == 0x2Eu32 {
+        if have1 && is_ascii_digit_scalar(c1) { return false }
+    }
+    true
+}
+
+priv fn push_unicode_escape(mut out: std.bytes.Bytes, cp: u32) {
+    out.push_str("\\u{")
+    let v: u32 = cp
+    let buf: [u8; 6] = [0u8; 6]
+    let len: u64 = 0u64
+    if v == 0u32 {
+        out.push_byte(HEX_LOWER[0])
+    } else {
+        while v > 0u32 {
+            buf[len] = HEX_LOWER[(v & 15u32).to_u64()]
+            len += 1u64
+            v = v >> 4u32
+        }
+        let k: u64 = len
+        while k > 0u64 {
+            k -= 1u64
+            out.push_byte(buf[k])
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn push_ascii_escape(mut out: std.bytes.Bytes, c: u8) {
+    if c == '"' { out.push_str("\\\"") }
+    else if c == '\\' { out.push_str("\\\\") }
+    else if c == 0x08u8 { out.push_str("\\b") }
+    else if c == 0x0Cu8 { out.push_str("\\f") }
+    else if c == 0x0Au8 { out.push_str("\\n") }
+    else if c == 0x0Du8 { out.push_str("\\r") }
+    else if c == 0x09u8 { out.push_str("\\t") }
+    else { push_unicode_escape(mut out, c.to_u32()) }
+}
+
+priv fn write_escaped_body(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    let seg: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c < 0x80u8 {
+            if c <= 0x1Fu8 || c == 0x7Fu8 || c == '"' || c == '\\' {
+                if i > seg { out.push_str(s[seg..i]) }
+                push_ascii_escape(mut out, c)
+                i += 1u64
+                seg = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        let w: u64 = utf8_width(c)
+        let cp: u32 = decode_scalar(b, i)
+        if is_disallowed_scalar(cp) || is_newline_scalar(cp) {
+            if i > seg { out.push_str(s[seg..i]) }
+            push_unicode_escape(mut out, cp)
+            i += w
+            seg = i
+            continue
+        }
+        i += w
+    }
+    if i > seg { out.push_str(s[seg..i]) }
+}
+
+/// Writes `s` as a bare identifier when possible, otherwise as a quoted string.
+priv fn write_string(mut out: std.bytes.Bytes, s: str) {
+    if is_valid_identifier(s) {
+        out.push_str(s)
+    } else {
+        out.push_byte('"')
+        write_escaped_body(mut out, s)
+        out.push_byte('"')
+    }
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, v: TypedValue) {
+    if v.type_annotation is .Some(t) {
+        out.push_byte('(')
+        write_string(mut out, t)
+        out.push_byte(')')
+    }
+    if v.value is .String(sv) {
+        write_string(mut out, sv)
+    } else if v.value is .Number(nv) {
+        out.push_str(nv.text)
+    } else if v.value is .Boolean(bv) {
+        if bv { out.push_str("#true") } else { out.push_str("#false") }
+    } else {
+        out.push_str("#null")
+    }
+}
+
+priv fn write_node(mut out: std.bytes.Bytes, n: Node, depth: u64) {
+    push_indent(mut out, depth)
+    if n.type_annotation is .Some(t) {
+        out.push_byte('(')
+        write_string(mut out, t)
+        out.push_byte(')')
+    }
+    write_string(mut out, n.name)
+    for a in n.arguments {
+        out.push_byte(' ')
+        write_value(mut out, a)
+    }
+    for p in n.properties {
+        out.push_byte(' ')
+        write_string(mut out, p.key)
+        out.push_byte('=')
+        write_value(mut out, p.value)
+    }
+    if n.children.len() > 0u64 {
+        out.push_str(" {\n")
+        for c in n.children {
+            write_node(mut out, c, depth + 1u64)
+        }
+        push_indent(mut out, depth)
+        out.push_str("}\n")
+    } else {
+        out.push_byte('\n')
+    }
+}
+
+/// Writes a Document in canonical KDL form. Every node ends with a newline
+/// (LF); a document with no nodes is a single newline.
+pub fn write(doc: Document) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    if doc.nodes.len() == 0u64 {
+        out.push_byte('\n')
+    } else {
+        for n in doc.nodes {
+            write_node(mut out, n, 0u64)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "\n"
+}

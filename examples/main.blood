@@ -1,0 +1,37 @@
+/// Quickstart example: parse an embedded KDL document, inspect it, and print canonical KDL.
+namespace sangue.kdl.examples
+
+// This document is valid KDL 2.0. It is embedded so the example runs anywhere.
+const SAMPLE: str = r#"package name="sangue-kdl" version="0.1.0" {
+    dependencies {
+        kdl "2.0.0" optional=#false
+    }
+}
+"#
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let doc: sangue.kdl.Document = try {
+        sangue.kdl.parse(SAMPLE)?
+    } catch {
+        e => {
+            let msg: str = std.text.with_capacity(160u64)
+            msg.push("could not parse the example: ")
+            msg.push("$e")
+            std.sys.Stdio.eprintln(msg)
+            return 1u8
+        }
+    }
+    let first = doc.nodes[0]
+    let summary: str = std.text.with_capacity(160u64)
+    summary.push("parsed ${sangue.kdl.node_count(doc)} node(s); first is '")
+    summary.push(first.name)
+    summary.push("' with ${first.arguments.len()} argument(s) and ${first.children.len()} child block(s)")
+    std.sys.Stdio.eprintln(summary)
+    let out: str = sangue.kdl.write(doc)
+    try {
+        std.sys.Stdio.write_out(out)?
+    } catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}

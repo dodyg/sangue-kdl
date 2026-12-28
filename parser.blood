@@ -1,0 +1,342 @@
+/// Phase 2: recursive-descent parser over the token stream that builds the
+/// owned AST (and decodes strings/numbers from token spans).
+namespace sangue.kdl
+
+priv struct Parser {
+    priv src: view str
+    priv toks: Vec<Token>
+    priv pos: u64
+    priv depth: u64
+}
+
+@inline(always)
+priv fn is_string_kind(k: TokenKind) -> bool {
+    k == .Ident || k == .Quoted || k == .RawQuoted || k == .MultiLine || k == .RawMultiLine
+}
+
+@inline(always)
+priv fn starts_entry(k: TokenKind) -> bool {
+    is_string_kind(k) || k == .Number || k == .Keyword || k == .LParen
+}
+
+@inline(always)
+priv fn cur(p: Parser) -> Token {
+    p.toks[p.pos]
+}
+
+@inline(always)
+priv fn cur_kind(p: Parser) -> TokenKind {
+    p.toks[p.pos].kind
+}
+
+@cold
+priv fn error_token(p: Parser, kind: ErrorKind, tok: Token, move message: str) -> ParseError {
+    make_error(p.src, kind, tok.start.to_u64(), message)
+}
+
+@cold
+priv fn error_here(p: Parser, kind: ErrorKind, move message: str) -> ParseError {
+    error_token(p, kind, p.toks[p.pos], message)
+}
+
+/// Skips line-space tokens (newlines, single-line comments, esclines).
+@inline
+priv fn skip_line_space(mut p: Parser) {
+    loop {
+        let k: TokenKind = p.toks[p.pos].kind
+        if k == .Newline || k == .Escline {
+            p.pos += 1u64
+            continue
+        }
+        break
+    }
+}
+
+/// Skips node-space (escline tokens and any preceding unicode whitespace or
+/// block comments recorded on the next token). Returns whether any was present.
+@inline
+priv fn skip_node_space(mut p: Parser) -> bool {
+    let seen: bool = false
+    loop {
+        let t: Token = p.toks[p.pos]
+        if t.kind == .Escline {
+            p.pos += 1u64
+            seen = true
+            continue
+        }
+        if t.spaced {
+            seen = true
+        }
+        break
+    }
+    seen
+}
+
+@inline
+priv fn skip_line_space_from(toks: Vec<Token>, start: u64) -> u64 {
+    let i = start
+    loop {
+        let k: TokenKind = toks[i].kind
+        if k == .Newline || k == .Escline {
+            i += 1u64
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// Parses `( node-space* string node-space* )`.
+priv fn parse_type_annotation(mut p: Parser) -> str fails { ParseError } {
+    p.pos += 1u64
+    let _ = skip_node_space(mut p)
+    let t: Token = cur(p)
+    if !is_string_kind(t.kind) {
+        fail error_token(p, .Syntax, t, "expected a type annotation string")
+    }
+    let name: str = decode_token_string(p.src, t)?
+    p.pos += 1u64
+    let _ = skip_node_space(mut p)
+    let close: Token = cur(p)
+    if close.kind != .RParen {
+        fail error_token(p, .Syntax, close, "expected ')' to close type annotation")
+    }
+    p.pos += 1u64
+    name
+}
+
+/// Parses `type? node-space* literal`.
+priv fn parse_value(mut p: Parser) -> TypedValue fails { ParseError } {
+    let ann: Option<str> = .None
+    if cur_kind(p) == .LParen {
+        let name: str = parse_type_annotation(mut p)?
+        ann = .Some(name)
+        let _ = skip_node_space(mut p)
+    }
+    let tok: Token = cur(p)
+    let lit: Value = Value.Null
+    if tok.kind == .Number {
+        lit = Value.Number(canonical_number(p.src, tok)?)
+    } else if tok.kind == .Keyword {
+        let start: u64 = tok.start.to_u64()
+        let lex: view str = p.src[start..start + tok.len.to_u64()]
+        if lex == "#true" { lit = Value.Boolean(true) }
+        else if lex == "#false" { lit = Value.Boolean(false) }
+        else if lex == "#null" { lit = Value.Null }
+        else {
+            let text: str = lex.to_owned()
+            lit = Value.Number(Number { kind: .Float, text })
+        }
+    } else if is_string_kind(tok.kind) {
+        lit = Value.String(decode_token_string(p.src, tok)?)
+    } else {
+        fail error_token(p, .Syntax, tok, "expected a value")
+    }
+    p.pos += 1u64
+    TypedValue { type_annotation: ann, value: lit }
+}
+
+/// Adds or replaces (rightmost wins) a property; the list is sorted after the node.
+priv fn add_property(mut props: Vec<Property>, move key: str, move value: TypedValue) {
+    let i: u64 = 0u64
+    while i < props.len() {
+        if props[i].key == key {
+            props[i].value = value
+            return
+        }
+        i += 1u64
+    }
+    props.push(Property { key, value })
+}
+
+/// Parses one argument or property, appending it when `keep` is true.
+priv fn parse_entry(mut p: Parser, mut args: Vec<TypedValue>, mut props: Vec<Property>, keep: bool) fails { ParseError } {
+    let k: TokenKind = cur_kind(p)
+    if k == .LParen {
+        let v: TypedValue = parse_value(mut p)?
+        if keep { args.push(move v) }
+        return
+    }
+    if is_string_kind(k) {
+        let t: Token = cur(p)
+        let key: str = decode_token_string(p.src, t)?
+        p.pos += 1u64
+        let save: u64 = p.pos
+        let _ = skip_node_space(mut p)
+        if cur_kind(p) == .Equals {
+            p.pos += 1u64
+            let _ = skip_node_space(mut p)
+            let v: TypedValue = parse_value(mut p)?
+            if keep { add_property(mut props, move key, move v) }
+            return
+        }
+        p.pos = save
+        let v: TypedValue = TypedValue { type_annotation: .None, value: Value.String(key) }
+        if keep { args.push(move v) }
+        return
+    }
+    let v: TypedValue = parse_value(mut p)?
+    if keep { args.push(move v) }
+}
+
+/// Parses `'{' nodes final-node? '}'` and returns its child nodes.
+priv fn parse_children_block(mut p: Parser) -> Vec<Node> fails { ParseError } {
+    if p.depth >= MAX_NESTING {
+        fail error_here(p, .Syntax, "children nesting is too deep")
+    }
+    p.depth += 1u64
+    p.pos += 1u64
+    let nodes: Vec<Node> = []
+    loop {
+        skip_line_space(mut p)
+        let k: TokenKind = cur_kind(p)
+        if k == .RBrace {
+            p.pos += 1u64
+            p.depth -= 1u64
+            return nodes
+        }
+        if k == .Eof {
+            fail error_here(p, .UnterminatedChildren, "unterminated children block: expected '}'")
+        }
+        let dropped: bool = false
+        if k == .Slashdash {
+            p.pos += 1u64
+            skip_line_space(mut p)
+            let nk: TokenKind = cur_kind(p)
+            if !is_string_kind(nk) && nk != .LParen {
+                fail error_here(p, .Syntax, "expected a node after '/-'")
+            }
+            dropped = true
+        }
+        let node: Node = parse_base_node(mut p)?
+        if !dropped {
+            nodes.push(move node)
+        }
+        let _ = skip_node_space(mut p)
+        let t: TokenKind = cur_kind(p)
+        if t == .RBrace { continue }
+        if t == .Newline || t == .Semicolon {
+            p.pos += 1u64
+            continue
+        }
+        if t == .Eof {
+            fail error_here(p, .UnterminatedChildren, "unterminated children block: expected '}'")
+        }
+        fail error_here(p, .Syntax, "expected newline, ';', or '}' after node")
+    }
+}
+
+/// Parses one node (after any node-level slashdash was already consumed).
+priv fn parse_base_node(mut p: Parser) -> Node fails { ParseError } {
+    let node_type: Option<str> = .None
+    if cur_kind(p) == .LParen {
+        let t: str = parse_type_annotation(mut p)?
+        node_type = .Some(t)
+        let _ = skip_node_space(mut p)
+    }
+    let nt: Token = cur(p)
+    if !is_string_kind(nt.kind) {
+        fail error_token(p, .Syntax, nt, "expected a node name string")
+    }
+    let name: str = decode_token_string(p.src, nt)?
+    p.pos += 1u64
+    let args: Vec<TypedValue> = []
+    let props: Vec<Property> = []
+    loop {
+        let had_space: bool = skip_node_space(mut p)
+        let k: TokenKind = cur_kind(p)
+        if k == .Slashdash {
+            let j: u64 = skip_line_space_from(p.toks, p.pos + 1u64)
+            let ak: TokenKind = p.toks[j].kind
+            if ak == .LBrace {
+                break
+            }
+            if starts_entry(ak) {
+                p.pos += 1u64
+                skip_line_space(mut p)
+                parse_entry(mut p, mut args, mut props, false)?
+                continue
+            }
+            fail error_token(p, .Syntax, p.toks[j], "expected an argument, property, or children block after '/-'")
+        }
+        if starts_entry(k) {
+            if !had_space {
+                fail error_here(p, .Syntax, "expected whitespace before argument or property")
+            }
+            parse_entry(mut p, mut args, mut props, true)?
+            continue
+        }
+        break
+    }
+    let children: Vec<Node> = []
+    let have_children: bool = false
+    loop {
+        let _ = skip_node_space(mut p)
+        let k: TokenKind = cur_kind(p)
+        if k == .Slashdash {
+            let j: u64 = skip_line_space_from(p.toks, p.pos + 1u64)
+            let tk: Token = p.toks[j]
+            if tk.kind != .LBrace {
+                fail error_token(p, .Syntax, tk, "after entries, '/-' must prefix a children block")
+            }
+            p.pos += 1u64
+            skip_line_space(mut p)
+            let _discarded: Vec<Node> = parse_children_block(mut p)?
+            continue
+        }
+        if k == .LBrace {
+            if have_children {
+                fail error_here(p, .Syntax, "node already has a children block")
+            }
+            children = parse_children_block(mut p)?
+            have_children = true
+            continue
+        }
+        break
+    }
+    let _ = skip_node_space(mut p)
+    if props.len() > 1u64 {
+        props.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    }
+    Node {
+        type_annotation: node_type,
+        name: name,
+        arguments: args,
+        properties: props,
+        children: children,
+    }
+}
+
+/// Parses the whole token stream into a Document.
+priv fn parse_tokens(src: str, move toks: Vec<Token>) -> Document fails { ParseError } {
+    let p = Parser { src: src, toks: toks, pos: 0u64, depth: 0u64 }
+    let nodes: Vec<Node> = []
+    loop {
+        skip_line_space(mut p)
+        let k: TokenKind = cur_kind(p)
+        if k == .Eof { break }
+        let dropped: bool = false
+        if k == .Slashdash {
+            p.pos += 1u64
+            skip_line_space(mut p)
+            let nk: TokenKind = cur_kind(p)
+            if !is_string_kind(nk) && nk != .LParen {
+                fail error_here(p, .Syntax, "expected a node after '/-'")
+            }
+            dropped = true
+        }
+        let node: Node = parse_base_node(mut p)?
+        if !dropped {
+            nodes.push(move node)
+        }
+        let _ = skip_node_space(mut p)
+        let t: TokenKind = cur_kind(p)
+        if t == .Newline || t == .Semicolon {
+            p.pos += 1u64
+            continue
+        }
+        if t == .Eof { break }
+        fail error_here(p, .Syntax, "expected newline, ';', or end of input after node")
+    }
+    Document { nodes: nodes }
+}

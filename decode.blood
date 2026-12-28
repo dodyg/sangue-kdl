@@ -1,0 +1,533 @@
+/// Phase 1b/2 helpers: number scanning + canonicalization and string decoding.
+namespace sangue.kdl
+
+/// Parts of a syntactically valid number token, with byte offsets into source.
+@derive(Copy)
+priv struct NumberScan {
+    priv end: u64
+    priv neg: bool
+    priv radix: u32
+    priv int_start: u64
+    priv int_end: u64
+    priv has_frac: bool
+    priv frac_start: u64
+    priv frac_end: u64
+    priv has_exp: bool
+    priv exp_neg: bool
+    priv exp_start: u64
+    priv exp_end: u64
+}
+
+priv fn number_digit_ok(c: u8, radix: u32) -> bool {
+    if radix == 16u32 { return is_hex_digit(c) }
+    if radix == 8u32 { return c >= '0' && c <= '7' }
+    if radix == 2u32 { return c == '0' || c == '1' }
+    c >= '0' && c <= '9'
+}
+
+priv fn number_digit_value(c: u8) -> u64 {
+    if c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' { return (c - 'a').to_u64() + 10u64 }
+    (c - 'A').to_u64() + 10u64
+}
+
+/// Validates and scans a number starting at `at` (digit, or sign followed by a digit).
+priv fn scan_number(src: str, at: u64) -> NumberScan fails { ParseError } {
+    let b: [u8] = src
+    let n: u64 = b.len
+    let i: u64 = at
+    let neg: bool = false
+    if i < n && (b[i] == '+' || b[i] == '-') {
+        neg = b[i] == '-'
+        i += 1u64
+    }
+    if i >= n || !is_ascii_digit(b[i]) {
+        fail make_error(src, .InvalidNumber, at, "invalid number")
+    }
+    let radix: u32 = 10u32
+    let int_start: u64 = i
+    if b[i] == '0' && i + 1u64 < n {
+        let p: u8 = b[i + 1u64]
+        if p == 'x' { radix = 16u32; int_start = i + 2u64 }
+        else if p == 'o' { radix = 8u32; int_start = i + 2u64 }
+        else if p == 'b' { radix = 2u32; int_start = i + 2u64 }
+    }
+    if radix != 10u32 {
+        let ds: u64 = int_start
+        if ds >= n || !number_digit_ok(b[ds], radix) {
+            fail make_error(src, .InvalidNumber, ds, "invalid number: expected a digit after the radix prefix")
+        }
+        let j: u64 = ds + 1u64
+        while j < n && (number_digit_ok(b[j], radix) || b[j] == '_') {
+            j += 1u64
+        }
+        if j < n && ident_char_len_at(b, j) != 0u64 {
+            fail make_error(src, .InvalidNumber, j, "invalid character after number")
+        }
+        return NumberScan {
+            end: j,
+            neg,
+            radix,
+            int_start: ds,
+            int_end: j,
+            has_frac: false,
+            frac_start: j,
+            frac_end: j,
+            has_exp: false,
+            exp_neg: false,
+            exp_start: j,
+            exp_end: j,
+        }
+    }
+    let j: u64 = i + 1u64
+    while j < n && (is_ascii_digit(b[j]) || b[j] == '_') {
+        j += 1u64
+    }
+    let int_end: u64 = j
+    let has_frac: bool = false
+    let frac_start: u64 = j
+    let frac_end: u64 = j
+    if j < n && b[j] == '.' {
+        has_frac = true
+        j += 1u64
+        frac_start = j
+        if j >= n || !is_ascii_digit(b[j]) {
+            fail make_error(src, .InvalidNumber, j, "invalid number: expected a digit after '.'")
+        }
+        j += 1u64
+        while j < n && (is_ascii_digit(b[j]) || b[j] == '_') {
+            j += 1u64
+        }
+        frac_end = j
+    }
+    let has_exp: bool = false
+    let exp_neg: bool = false
+    let exp_start: u64 = j
+    let exp_end: u64 = j
+    if j < n && (b[j] == 'e' || b[j] == 'E') {
+        has_exp = true
+        j += 1u64
+        if j < n && (b[j] == '+' || b[j] == '-') {
+            exp_neg = b[j] == '-'
+            j += 1u64
+        }
+        exp_start = j
+        if j >= n || !is_ascii_digit(b[j]) {
+            fail make_error(src, .InvalidNumber, j, "invalid number: expected a digit in exponent")
+        }
+        j += 1u64
+        while j < n && (is_ascii_digit(b[j]) || b[j] == '_') {
+            j += 1u64
+        }
+        exp_end = j
+    }
+    if j < n && ident_char_len_at(b, j) != 0u64 {
+        fail make_error(src, .InvalidNumber, j, "invalid character after number")
+    }
+    NumberScan {
+        end: j,
+        neg,
+        radix,
+        int_start: i,
+        int_end,
+        has_frac,
+        frac_start,
+        frac_end,
+        has_exp,
+        exp_neg,
+        exp_start,
+        exp_end,
+    }
+}
+
+priv fn push_clean_digits(mut out: std.bytes.Bytes, b: [u8], from: u64, to: u64) {
+    let k: u64 = from
+    while k < to {
+        let c: u8 = b[k]
+        if c != '_' { out.push_byte(c) }
+        k += 1u64
+    }
+}
+
+/// Pushes digits without underscores and without leading zeros, keeping one '0'.
+priv fn push_normalized_uint_digits(mut out: std.bytes.Bytes, b: [u8], from: u64, to: u64) {
+    let nonz: bool = false
+    let k: u64 = from
+    while k < to {
+        let c: u8 = b[k]
+        if c != '_' {
+            if c != '0' { nonz = true }
+            if nonz { out.push_byte(c) }
+        }
+        k += 1u64
+    }
+    if !nonz { out.push_byte('0') }
+}
+
+priv fn radix_to_decimal(src: str, s: NumberScan) -> str fails { ParseError } {
+    let b: [u8] = src
+    let radix: u64 = s.radix.to_u64()
+    let acc: u64 = 0u64
+    let overflow: bool = false
+    let nonzero: bool = false
+    let k: u64 = s.int_start
+    while k < s.int_end {
+        let c: u8 = b[k]
+        k += 1u64
+        if c == '_' { continue }
+        let d: u64 = number_digit_value(c)
+        if d != 0u64 { nonzero = true }
+        if acc > (std.u64.MAX - d) / radix {
+            overflow = true
+            break
+        }
+        acc = acc * radix + d
+    }
+    if !overflow {
+        if !nonzero { return "0" }
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        if s.neg { out.push_byte('-') }
+        out.push_u64(acc)
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
+    let clean = std.bytes.Bytes.with_capacity(s.int_end - s.int_start + 1u64)
+    if s.neg { clean.push_byte('-') }
+    push_clean_digits(mut clean, b, s.int_start, s.int_end)
+    let clean_s: str = std.bytes.Bytes.into_str(move clean) ?? ""
+    let big: std.bigint.BigInt = try {
+        std.bigint.BigInt.parse_radix(clean_s, s.radix)?
+    } catch {
+        std.Malformed { at: _ } => fail make_error(src, .InvalidNumber, s.int_start, "invalid number")
+    }
+    std.bigint.BigInt.to_str(big)
+}
+
+/// Converts a validated Number token into its canonical [[Number]] form.
+priv fn canonical_number(src: str, tok: Token) -> Number fails { ParseError } {
+    let start: u64 = tok.start.to_u64()
+    let s: NumberScan = scan_number(src, start)?
+    let b: [u8] = src
+    if s.radix != 10u32 {
+        let text: str = radix_to_decimal(src, s)?
+        return Number { kind: .Integer, text }
+    }
+    if s.has_frac || s.has_exp {
+        let out = std.bytes.Bytes.with_capacity(s.end - start + 4u64)
+        if s.neg { out.push_byte('-') }
+        push_normalized_uint_digits(mut out, b, s.int_start, s.int_end)
+        if s.has_frac {
+            out.push_byte('.')
+            push_clean_digits(mut out, b, s.frac_start, s.frac_end)
+        }
+        if s.has_exp {
+            out.push_byte('E')
+            let exp_nonz: bool = false
+            let ek: u64 = s.exp_start
+            while ek < s.exp_end {
+                let ec: u8 = b[ek]
+                if ec != '_' && ec != '0' { exp_nonz = true; break }
+                ek += 1u64
+            }
+            if exp_nonz {
+                if s.exp_neg { out.push_byte('-') } else { out.push_byte('+') }
+                push_normalized_uint_digits(mut out, b, s.exp_start, s.exp_end)
+            } else {
+                out.push_byte('+')
+                out.push_byte('0')
+            }
+        }
+        let text: str = std.bytes.Bytes.into_str(move out) ?? ""
+        return Number { kind: .Float, text }
+    }
+    let first_nz: u64 = s.int_end
+    let k: u64 = s.int_start
+    while k < s.int_end {
+        let c: u8 = b[k]
+        if c != '_' && c != '0' {
+            first_nz = k
+            break
+        }
+        k += 1u64
+    }
+    if first_nz == s.int_end {
+        return Number { kind: .Integer, text: "0" }
+    }
+    let out = std.bytes.Bytes.with_capacity(s.end - start + 1u64)
+    if s.neg { out.push_byte('-') }
+    push_clean_digits(mut out, b, first_nz, s.int_end)
+    let text: str = std.bytes.Bytes.into_str(move out) ?? ""
+    Number { kind: .Integer, text }
+}
+
+// ---------------------------------------------------------------------------
+// String decoding
+// ---------------------------------------------------------------------------
+
+/// Decodes one escape sequence at `at` (a backslash) into `out`, returning the
+/// offset just past it. Handles whitespace escapes by skipping them.
+priv fn decode_escape_into(src: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { ParseError } {
+    let b: [u8] = src
+    let n: u64 = b.len
+    let j: u64 = at + 1u64
+    if j >= n {
+        fail make_error(src, .UnterminatedString, at, "unterminated escape sequence")
+    }
+    let c: u8 = b[j]
+    if c == 'n' { out.push_byte('\n'); return j + 1u64 }
+    if c == 'r' { out.push_byte('\r'); return j + 1u64 }
+    if c == 't' { out.push_byte('\t'); return j + 1u64 }
+    if c == '\\' { out.push_byte('\\'); return j + 1u64 }
+    if c == '"' { out.push_byte('"'); return j + 1u64 }
+    if c == 'b' { out.push_byte(0x08u8); return j + 1u64 }
+    if c == 'f' { out.push_byte(0x0Cu8); return j + 1u64 }
+    if c == 's' { out.push_byte(' '); return j + 1u64 }
+    if c == 'u' {
+        let k0: u64 = j + 1u64
+        if k0 >= n || b[k0] != '{' {
+            fail make_error(src, .InvalidUnicodeEscape, at, "invalid unicode escape")
+        }
+        let d0: u64 = k0 + 1u64
+        let k: u64 = d0
+        while k < n && k - d0 < 6u64 && is_hex_digit(b[k]) {
+            k += 1u64
+        }
+        if k == d0 || k >= n || b[k] != '}' {
+            fail make_error(src, .InvalidUnicodeEscape, at, "invalid unicode escape")
+        }
+        let cp: u32 = 0u32
+        let t: u64 = d0
+        while t < k {
+            cp = (cp << 4u32) | hex_digit_value(b[t])
+            t += 1u64
+        }
+        if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+            fail make_error(src, .InvalidUnicodeEscape, at, "invalid unicode escape: not a Unicode scalar value")
+        }
+        out.push_scalar(cp)
+        return k + 1u64
+    }
+    let sl: u64 = space_len_at(b, j)
+    let nl: u64 = newline_len_at(b, j)
+    if sl > 0u64 || nl > 0u64 {
+        let k: u64 = j
+        while k < n {
+            let w: u64 = space_or_newline_len_at(b, k)
+            if w == 0u64 { break }
+            k += w
+        }
+        return k
+    }
+    fail make_error(src, .InvalidEscape, at, "invalid escape sequence")
+}
+
+/// Decodes a single-line quoted string body in `src[from..to]`.
+priv fn decode_quoted_body(src: str, from: u64, to: u64) -> str fails { ParseError } {
+    let b: [u8] = src
+    // Fast path: no escapes means the body is already its decoded value.
+    let first_bs: u64 = std.bytes.find_byte(b, from, to, '\\')
+    if first_bs >= to {
+        let part: view str = src[from..to]
+        return part.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let k: u64 = from
+    let seg: u64 = from
+    while k < to {
+        let c: u8 = b[k]
+        if c == '\\' {
+            if k > seg { out.push_str(src[seg..k]) }
+            k = decode_escape_into(src, k, mut out)?
+            seg = k
+            continue
+        }
+        if c == '\n' || c == '\r' || c == 0x0Bu8 || c == 0x0Cu8 {
+            fail make_error(src, .UnterminatedString, k, "newline in single-line string")
+        }
+        if c >= 0x80u8 && newline_len_at(b, k) > 0u64 {
+            fail make_error(src, .UnterminatedString, k, "newline in single-line string")
+        }
+        k += 1u64
+    }
+    if k > seg { out.push_str(src[seg..k]) }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Resolves non-whitespace escapes in an already validated, dedented string.
+priv fn resolve_escapes_str(s: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let k: u64 = 0u64
+    let seg: u64 = 0u64
+    while k < n {
+        if b[k] == '\\' && k + 1u64 < n {
+            if k > seg { out.push_str(s[seg..k]) }
+            let c: u8 = b[k + 1u64]
+            if c == 'n' { out.push_byte('\n'); k += 2u64 }
+            else if c == 'r' { out.push_byte('\r'); k += 2u64 }
+            else if c == 't' { out.push_byte('\t'); k += 2u64 }
+            else if c == '\\' { out.push_byte('\\'); k += 2u64 }
+            else if c == '"' { out.push_byte('"'); k += 2u64 }
+            else if c == 'b' { out.push_byte(0x08u8); k += 2u64 }
+            else if c == 'f' { out.push_byte(0x0Cu8); k += 2u64 }
+            else if c == 's' { out.push_byte(' '); k += 2u64 }
+            else if c == 'u' {
+                let d0: u64 = k + 3u64
+                let t: u64 = d0
+                while t < n && b[t] != '}' {
+                    t += 1u64
+                }
+                let cp: u32 = 0u32
+                let q: u64 = d0
+                while q < t {
+                    cp = (cp << 4u32) | hex_digit_value(b[q])
+                    q += 1u64
+                }
+                out.push_scalar(cp)
+                k = if t < n { t + 1u64 } else { t }
+            } else {
+                out.push_byte(c)
+                k += 2u64
+            }
+            seg = k
+            continue
+        }
+        k += 1u64
+    }
+    if k > seg { out.push_str(s[seg..k]) }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Decodes a multi-line string token (raw or escaped).
+priv fn decode_multiline(src: str, tok: Token) -> str fails { ParseError } {
+    let b: [u8] = src
+    let start: u64 = tok.start.to_u64()
+    let end: u64 = start + tok.len.to_u64()
+    let raw: bool = tok.kind == .RawMultiLine
+    let hashes: u64 = if raw { raw_hash_count(src, start) } else { 0u64 }
+    let q: u64 = start + hashes
+    let body_start: u64 = q + 3u64
+    let nl0: u64 = newline_len_at(b, body_start)
+    if nl0 == 0u64 {
+        fail make_error(src, .UnterminatedString, start, "multi-line string must begin with a newline")
+    }
+    body_start += nl0
+    let body_end: u64 = end - 3u64 - hashes
+    let pre_b = std.bytes.Bytes.with_capacity(body_end - body_start + 8u64)
+    let k: u64 = body_start
+    while k < body_end {
+        let nl: u64 = newline_len_at(b, k)
+        if nl > 0u64 {
+            pre_b.push_byte('\n')
+            k += nl
+            continue
+        }
+        if !raw && b[k] == '\\' {
+            let j: u64 = k + 1u64
+            if j < body_end {
+                let ws_len: u64 = space_or_newline_len_at(b, j)
+                if ws_len > 0u64 {
+                    let t: u64 = j
+                    while t < body_end {
+                        let w: u64 = space_or_newline_len_at(b, t)
+                        if w == 0u64 { break }
+                        t += w
+                    }
+                    k = t
+                    continue
+                }
+            }
+            let e: u64 = scan_escape(src, k)?
+            pre_b.push_str(src[k..e])
+            k = e
+            continue
+        }
+        pre_b.push_byte(b[k])
+        k += 1u64
+    }
+    let pre: str = std.bytes.Bytes.into_str(move pre_b) ?? ""
+    let pb: [u8] = pre
+    let plen: u64 = pb.len
+    let last_lf: u64 = plen
+    let t: u64 = plen
+    while t > 0u64 {
+        t -= 1u64
+        if pb[t] == '\n' {
+            last_lf = t
+            break
+        }
+    }
+    let tail_start: u64 = if last_lf < plen { last_lf + 1u64 } else { 0u64 }
+    let u: u64 = tail_start
+    while u < plen {
+        let w: u64 = space_len_at(pb, u)
+        if w == 0u64 {
+            fail make_error(src, .InvalidMultilineString, body_end, "closing line of multi-line string must contain only whitespace")
+        }
+        u += w
+    }
+    let pref_len: u64 = plen - tail_start
+    let out = std.bytes.Bytes.with_capacity(plen)
+    if last_lf < plen {
+        let line_start: u64 = 0u64
+        loop {
+            let line_end: u64 = line_start
+            while line_end < last_lf && pb[line_end] != '\n' {
+                line_end += 1u64
+            }
+            let all_ws: bool = true
+            let x: u64 = line_start
+            while x < line_end {
+                let w: u64 = space_len_at(pb, x)
+                if w == 0u64 {
+                    all_ws = false
+                    break
+                }
+                x += w
+            }
+            if !all_ws {
+                if line_end - line_start < pref_len {
+                    fail make_error(src, .InvalidMultilineString, body_end, "a line of the multi-line string does not match the closing line's indentation")
+                }
+                let m: u64 = 0u64
+                while m < pref_len {
+                    if pb[line_start + m] != pb[tail_start + m] {
+                        fail make_error(src, .InvalidMultilineString, body_end, "a line of the multi-line string does not match the closing line's indentation")
+                    }
+                    m += 1u64
+                }
+                if line_end > line_start + pref_len {
+                    out.push_str(pre[line_start + pref_len..line_end])
+                }
+            }
+            if line_end >= last_lf { break }
+            out.push_byte('\n')
+            line_start = line_end + 1u64
+        }
+    }
+    let dedented: str = std.bytes.Bytes.into_str(move out) ?? ""
+    if raw { return dedented }
+    resolve_escapes_str(dedented)
+}
+
+/// Decodes a string token (identifier, quoted, raw, or multi-line) into its value.
+priv fn decode_token_string(src: str, tok: Token) -> str fails { ParseError } {
+    let start: u64 = tok.start.to_u64()
+    let end: u64 = start + tok.len.to_u64()
+    if tok.kind == .Ident {
+        let part: view str = src[start..end]
+        return part.to_owned()
+    }
+    if tok.kind == .Quoted {
+        return decode_quoted_body(src, start + 1u64, end - 1u64)?
+    }
+    if tok.kind == .RawQuoted {
+        let hashes: u64 = raw_hash_count(src, start)
+        let part: view str = src[start + hashes + 1u64..end - 1u64 - hashes]
+        return part.to_owned()
+    }
+    if tok.kind == .MultiLine || tok.kind == .RawMultiLine {
+        return decode_multiline(src, tok)?
+    }
+    fail make_error(src, .Syntax, start, "expected a string token")
+}

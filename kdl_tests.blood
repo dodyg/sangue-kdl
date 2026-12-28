@@ -1,0 +1,337 @@
+/// Unit tests for the sangue.kdl KDL 2.0 lexer, parser, AST, and canonical writer.
+namespace sangue.kdl
+
+priv fn doc_of(src: str) -> Document {
+    parse(src) ?? Document { nodes: [] }
+}
+
+priv fn canonical_of(src: str) -> str {
+    write(doc_of(src))
+}
+
+priv fn error_of(src: str) -> ParseError {
+    try {
+        let _ = parse(src)?
+        ParseError { kind: .Syntax, offset: 0u64, line: 0u64, column: 0u64, message: "no error" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn fails_parse(src: str) -> bool {
+    try {
+        let _ = parse(src)?
+        false
+    } catch {
+        ParseError { .. } => true
+    }
+}
+
+priv fn opt_is(opt: Option<str>, want: str) -> bool {
+    opt is .Some(v) && v == want
+}
+
+test "empty and comment-only documents write a newline" {
+    assert write(doc_of("")) == "\n"
+    assert write(doc_of("   \n\t\n// hi\n/* a /* nested */ b */\n")) == "\n"
+    assert write(doc_of("// only")) == "\n"
+    assert write(doc_of("/* x */")) == "\n"
+    assert node_count(doc_of("")) == 0u64
+}
+
+test "node fields preserve arguments annotations and sorted properties" {
+    let doc: Document = doc_of(r#"(root)node (u8)1 2 key=(regex)"x" child=val { (t)kid 3 }"#)
+    assert doc.nodes.len() == 1u64
+    assert doc.nodes[0].name == "node"
+    assert opt_is(doc.nodes[0].type_annotation, "root")
+    assert doc.nodes[0].arguments.len() == 2u64
+    assert opt_is(doc.nodes[0].arguments[0].type_annotation, "u8")
+    assert doc.nodes[0].arguments[0].value is .Number(a0) && a0.kind == .Integer && a0.text == "1"
+    assert doc.nodes[0].arguments[1].value is .Number(a1) && a1.text == "2"
+    assert doc.nodes[0].properties.len() == 2u64
+    assert doc.nodes[0].properties[0].key == "child"
+    assert doc.nodes[0].properties[0].value.value is .String(cv) && cv == "val"
+    assert doc.nodes[0].properties[1].key == "key"
+    assert opt_is(doc.nodes[0].properties[1].value.type_annotation, "regex")
+    assert doc.nodes[0].properties[1].value.value is .String(kv) && kv == "x"
+    assert doc.nodes[0].children.len() == 1u64
+    assert doc.nodes[0].children[0].name == "kid"
+    assert opt_is(doc.nodes[0].children[0].type_annotation, "t")
+    assert node_count(doc) == 2u64
+    assert write(doc) == "(root)node (u8)1 2 child=val key=(regex)x {\n    (t)kid 3\n}\n"
+}
+
+test "duplicate properties keep rightmost and sort alphabetically" {
+    let doc: Document = doc_of(r#"node z=1 a=1 b=2 a=3 "a"=4"#)
+    assert doc.nodes[0].properties.len() == 3u64
+    assert doc.nodes[0].properties[0].key == "a"
+    assert doc.nodes[0].properties[0].value.value is .Number(av) && av.text == "4"
+    assert doc.nodes[0].properties[1].key == "b"
+    assert doc.nodes[0].properties[2].key == "z"
+    assert write(doc) == "node a=4 b=2 z=1\n"
+}
+
+test "arguments keep order and print before properties" {
+    let doc: Document = doc_of("node p=1 \"one\" q=2 3 \"two\"")
+    assert doc.nodes[0].arguments.len() == 3u64
+    assert doc.nodes[0].arguments[0].value is .String(a0) && a0 == "one"
+    assert doc.nodes[0].arguments[1].value is .Number(a1) && a1.text == "3"
+    assert doc.nodes[0].arguments[2].value is .String(a2) && a2 == "two"
+    assert doc.nodes[0].properties.len() == 2u64
+    assert doc.nodes[0].properties[0].key == "p"
+    assert doc.nodes[0].properties[1].key == "q"
+    assert write(doc) == "node one 3 two p=1 q=2\n"
+}
+
+test "numbers canonicalize integers floats radices and keyword floats" {
+    assert canonical_of("node 0x01 0b1010 0o17 -0x10 +10 011 -0 1_2_3") == "node 1 10 15 -16 10 11 0 123\n"
+    assert canonical_of("node 1.0 1e10 1.0e-10 1.23E+1000 1_1.0 1.0_2 0.0 -10.0") == "node 1.0 1E+10 1.0E-10 1.23E+1000 11.0 1.02 0.0 -10.0\n"
+    assert canonical_of("node 1e-00 1E+0 0.0e0 01.50") == "node 1E+0 1E+0 0.0E+0 1.50\n"
+    assert canonical_of("node 0xABCDEF0123456789abcdef 123456789012345678901234567890") == "node 207698809136909011942886895 123456789012345678901234567890\n"
+    assert canonical_of("node -0xABCDEF0123456789abcdef") == "node -207698809136909011942886895\n"
+    assert canonical_of("floats #inf #-inf #nan") == "floats #inf #-inf #nan\n"
+    let doc: Document = doc_of("node 42 0x2a 1.5 #nan #true #null")
+    assert doc.nodes[0].arguments[0].value is .Number(a0) && a0.kind == .Integer && a0.text == "42"
+    assert doc.nodes[0].arguments[1].value is .Number(a1) && a1.text == "42"
+    assert doc.nodes[0].arguments[2].value is .Number(a2) && a2.kind == .Float && a2.text == "1.5"
+    assert doc.nodes[0].arguments[3].value is .Number(a3) && a3.kind == .Float && a3.text == "#nan"
+    assert doc.nodes[0].arguments[4].value is .Boolean(t) && t
+    assert doc.nodes[0].arguments[5].value is .Null
+}
+
+test "strings decode escapes raw forms and canonical quoting" {
+    assert canonical_of(r#"node "a b""#) == "node \"a b\"\n"
+    assert canonical_of(r##"node #"a\b"#"##) == "node \"a\\\\b\"\n"
+    assert canonical_of(r##"node "x\u{0a}y""##) == "node \"x\\ny\"\n"
+    assert canonical_of(r#"node "arg" "true" "0node" "foo bar" "+" "-" "." "+." "a/b""#) == "node arg \"true\" \"0node\" \"foo bar\" + - . +. \"a/b\"\n"
+    assert canonical_of(r##"node "\u{1}\u{7f}\u{200e}\u{feff}\u{85}\u{b}""##) == "node \"\\u{1}\\u{7f}\\u{200e}\\u{feff}\\u{85}\\u{b}\"\n"
+    let doc: Document = doc_of(r##"node "\u{1F600}""##)
+    assert doc.nodes[0].arguments[0].value is .String(ev) && ev == "\u{1F600}"
+    assert write(doc) == "node 😀\n"
+    assert canonical_of("node \"日本語\" \"a\\u{1F600}b\"") == "node 日本語 a😀b\n"
+}
+
+test "multiline strings dedent normalize newlines and handle escapes" {
+    let basic = "node \"\"\"\n    foo\n      bar\n    \"\"\""
+    assert canonical_of(basic) == "node \"foo\\n  bar\"\n"
+    let crlf = "node \"\"\"\r\n  a\r\n  b\r\n  \"\"\""
+    assert canonical_of(crlf) == "node \"a\\nb\"\n"
+    assert canonical_of("node \"\"\"\n\"\"\"") == "node \"\"\n"
+    assert canonical_of("node \"\"\"\n\t\"\"\"") == "node \"\"\n"
+    let raw_ml: str = r##"node #"""
+  x
+    y
+  """#"##
+    assert canonical_of(raw_ml) == "node \"x\\n  y\"\n"
+    assert canonical_of("node \"\"\"\n  a\n\t \n  b\n  \"\"\"") == "node \"a\\n\\nb\"\n"
+    assert canonical_of("node \"\"\"\n  foo \\\nbar\n  baz\n  \"\"\"") == "node \"foo bar\\nbaz\"\n"
+    assert canonical_of("node \"\"\"\n\\\"\"\"\n\"\"\"") == "node \"\\\"\\\"\\\"\"\n"
+    assert fails_parse("node \"\"\"one\"\"\"")
+    assert fails_parse("node \"\"\"\n  a\n b\n  \"\"\"")
+    assert fails_parse("node \"\"\"\n  foo\n  bar\\\n  \"\"\"")
+    assert fails_parse("node \"a\nb\"")
+}
+
+test "slashdash comments hide nodes entries properties and children" {
+    assert canonical_of("/- node1 1 2\nnode2 3\n") == "node2 3\n"
+    assert canonical_of("node foo /- arg bar\n") == "node foo bar\n"
+    assert canonical_of("node /- p=1 q=2\n") == "node q=2\n"
+    assert canonical_of("node 1 /-\n2 3\n") == "node 1 3\n"
+    assert canonical_of("node { /- a\n b }\n") == "node {\n    b\n}\n"
+    assert canonical_of("node /-{ one } { two } /-{ three }\n") == "node {\n    two\n}\n"
+    assert canonical_of("/- (t)node 1 2\nnode3\n") == "node3\n"
+    assert fails_parse("node /-")
+    assert fails_parse("node /-;")
+    assert fails_parse("node /- { a } b")
+    assert fails_parse("node { a /- }")
+    assert fails_parse("node { a } /- { b } { c }")
+}
+
+test "line continuations join nodes and hide comments" {
+    assert canonical_of("node \\\n  arg1 \\ // comment\n  arg2\n") == "node arg1 arg2\n"
+    assert canonical_of("a\n\\\nb\n") == "a\nb\n"
+    assert canonical_of("node \\\n  /- arg arg2\n") == "node arg2\n"
+    assert canonical_of("node \\") == "node\n"
+    assert fails_parse("node \\x\n")
+}
+
+test "KDL newline and unicode whitespace sets" {
+    let doc: Document = doc_of("a\u{b}b\u{c}c\u{85}d\u{2028}e\u{2029}f")
+    assert doc.nodes.len() == 6u64
+    assert write(doc) == "a\nb\nc\nd\ne\nf\n"
+    assert canonical_of("node1\r\nnode2\r\n") == "node1\nnode2\n"
+    assert canonical_of("node\u{a0}arg\u{3000}next") == "node arg next\n"
+    assert canonical_of("node\u{1680}arg\u{2000}next") == "node arg next\n"
+    assert fails_parse("node \"a\rb\"")
+}
+
+test "type annotations parse on nodes arguments and properties" {
+    assert canonical_of("( type )node ( t ) 1 key=( k ) #true\n") == "(type)node (t)1 key=(k)#true\n"
+    assert canonical_of("node (\"type/\")1 (\"\")#true\n") == "node (\"type/\")1 (\"\")#true\n"
+    assert opt_is(doc_of("(ty)n").nodes[0].type_annotation, "ty")
+    assert canonical_of("node key=(t) 5\n") == "node key=(t)5\n"
+    assert fails_parse("( )node")
+    assert fails_parse("()node")
+    assert fails_parse("node (type)")
+    assert fails_parse("node key=(type)")
+    assert fails_parse("node (type)key=10")
+    assert fails_parse("node (ty)/-node")
+}
+
+test "parse errors carry kind position line and column" {
+    let e1: ParseError = error_of("node 0n")
+    assert e1.kind == .InvalidNumber
+    assert e1.line == 1u64 && e1.column == 7u64 && e1.offset == 6u64
+    assert std.text.show(e1) == "line 1, column 7: invalid character after number"
+    let e2: ParseError = error_of("node\n  \"unterminated")
+    assert e2.kind == .UnterminatedString
+    assert e2.line == 2u64 && e2.column == 3u64
+    let e3: ParseError = error_of("/* nope")
+    assert e3.kind == .UnterminatedBlockComment && e3.line == 1u64 && e3.column == 1u64
+    let e4: ParseError = error_of("node { child")
+    assert e4.kind == .UnterminatedChildren
+    let e5: ParseError = error_of("node \"\\u{D800}\"")
+    assert e5.kind == .InvalidUnicodeEscape
+    let e6: ParseError = error_of("node \"\\q\"")
+    assert e6.kind == .InvalidEscape
+    let e7: ParseError = error_of("\u{feff}\u{feff}node")
+    assert e7.kind == .DisallowedCodePoint && e7.offset == 3u64
+    let e8: ParseError = error_of("node true")
+    assert e8.kind == .InvalidIdentifier
+    let e9: ParseError = error_of("node .1")
+    assert e9.kind == .InvalidIdentifier
+    let bad_bytes: [u8; 3] = [110u8, 32u8, 255u8]
+    let utf8_ok: bool = try {
+        let _ = parse_bytes(bad_bytes)?
+        false
+    } catch {
+        e => e.kind == .InvalidUtf8
+    }
+    assert utf8_ok
+}
+
+test "identifier validity drives canonical quoting and rejected keywords" {
+    assert canonical_of("node a-b .md --this +. ++ ?15 _15 +inf true_id\n") == "node a-b .md --this +. ++ ?15 _15 +inf true_id\n"
+    assert fails_parse("inf")
+    assert fails_parse("node -inf")
+    assert fails_parse("node nan=1")
+    assert fails_parse("node true")
+    assert fails_parse("node null")
+    assert fails_parse("node .1")
+    assert fails_parse("node .0n")
+    assert fails_parse("node +0n")
+    assert fails_parse("node 1.0v2")
+    assert fails_parse("node -1em")
+    assert canonical_of("node \"true\" \"0\" \"1.0\" \"\" \"a=b\" \"a#b\" \"a/b\" \"a b\"") == "node \"true\" \"0\" \"1.0\" \"\" \"a=b\" \"a#b\" \"a/b\" \"a b\"\n"
+    assert canonical_of("node \"+\" \"-\" \".\" \"+.\" \"..\" \".-\" \"+.a\" \"-a.b\"") == "node + - . +. .. .- +.a -a.b\n"
+}
+
+test "canonical output round-trips and is idempotent" {
+    let samples: Vec<str> = [
+        r#"(root)n (u8)1 p=2 { c "x y"; d #true }"#,
+        r#"node "a b" 15.7 0x10 key=#null { k 1; k2 2 }"#,
+        r##"multi "line1\nline2\t\"q\" \\ \u{1}"; other #"raw\n"#"##,
+        "node \"\"\"\n  alpha\n    beta\n  \"\"\"",
+        "a; b\nc { d }",
+        r#"/- gone { x }; keep 1 2 k=v"#,
+    ]
+    for s in samples {
+        let doc: Document = parse(s)?
+        let out: str = write(doc)
+        let doc2: Document = parse(out)?
+        assert write(doc2) == out
+        assert doc2 == doc
+        assert node_count(doc2) == node_count(doc)
+    }
+}
+
+test "BOM and version marker are accepted only at document start" {
+    let src = "\u{feff}/- kdl-version 2\nnode 1\n"
+    let doc: Document = doc_of(src)
+    assert doc.nodes.len() == 1u64 && doc.nodes[0].name == "node"
+    assert write(doc) == "node 1\n"
+    assert canonical_of("/- kdl-version 1\nnode 2\n") == "node 2\n"
+    assert fails_parse("node \u{feff}arg")
+    assert fails_parse("\u{feff}\u{feff}node")
+}
+
+test "children blocks semicolons and node terminators" {
+    let doc: Document = doc_of("parent { a; b { c } }\nnode1; node2;\n")
+    assert doc.nodes.len() == 3u64
+    assert doc.nodes[0].children.len() == 2u64
+    assert doc.nodes[0].children[1].children.len() == 1u64
+    assert node_count(doc) == 6u64
+    assert write(doc) == "parent {\n    a\n    b {\n        c\n    }\n}\nnode1\nnode2\n"
+    assert canonical_of("node {}") == "node\n"
+    assert canonical_of("node{a{b}}") == "node {\n    a {\n        b\n    }\n}\n"
+    assert fails_parse("node { a")
+    assert fails_parse("node { a } b")
+    assert fails_parse("node1;;node2")
+    assert fails_parse("node1 }")
+}
+
+test "lexer token stream carries kinds spans and spacing" {
+    let toks: Vec<Token> = tokenize("node 1 \"s\" k=v\n")?
+    assert toks.len() == 8u64
+    assert toks[0].kind == .Ident && toks[0].start == 0u32 && toks[0].len == 4u32 && !toks[0].spaced
+    assert toks[1].kind == .Number && toks[1].start == 5u32 && toks[1].len == 1u32 && toks[1].spaced
+    assert toks[2].kind == .Quoted && toks[2].start == 7u32 && toks[2].len == 3u32
+    assert toks[3].kind == .Ident && toks[3].start == 11u32
+    assert toks[4].kind == .Equals
+    assert toks[5].kind == .Ident
+    assert toks[6].kind == .Newline
+    assert toks[7].kind == .Eof
+    assert std.mem.size_of<Token>() <= 16u64
+}
+
+test "unicode scalars and escapes round-trip in strings and identifiers" {
+    assert canonical_of("node 日本語 😀 \"a\\u{1F600}b\"") == "node 日本語 😀 a😀b\n"
+    let nbsp_doc: Document = doc_of("node \"a\u{a0}b\"")
+    assert nbsp_doc.nodes[0].arguments.len() == 1u64
+    assert write(nbsp_doc) == "node \"a\u{a0}b\"\n"
+    let nel_doc: Document = doc_of("node \"a\\u{85}b\"")
+    assert write(nel_doc) == "node \"a\\u{85}b\"\n"
+    let esc_doc: Document = doc_of(r##"node "\u{1F600}""##)
+    assert esc_doc.nodes[0].arguments[0].value is .String(ev) && ev == "😀"
+    assert write(esc_doc) == "node 😀\n"
+}
+
+test "deeply nested children parse and write recursively" {
+    let s: str = "leaf"
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let wrapped: str = std.text.with_capacity(s.len() + 8u64)
+        wrapped.push("a { ")
+        wrapped.push(s)
+        wrapped.push(" }")
+        s = wrapped
+        i += 1u64
+    }
+    let doc: Document = parse(s)?
+    assert node_count(doc) == 201u64
+    let out: str = write(doc)
+    let doc2: Document = parse(out)?
+    assert node_count(doc2) == 201u64
+}
+
+test "children nesting beyond MAX_NESTING fails cleanly" {
+    let s: str = std.text.with_capacity(MAX_NESTING * 6u64 + 16u64)
+    let i: u64 = 0u64
+    while i < MAX_NESTING + 1u64 {
+        s.push("a { ")
+        i += 1u64
+    }
+    s.push("leaf")
+    i = 0u64
+    while i < MAX_NESTING + 1u64 {
+        s.push(" }")
+        i += 1u64
+    }
+    let rejected: bool = try {
+        let _ = parse(s)?
+        false
+    } catch {
+        e => e.kind == .Syntax && e.message == "children nesting is too deep"
+    }
+    assert rejected
+}
