@@ -1,0 +1,14 @@
+.blood/
+.blood-db/
+
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dSYM/
