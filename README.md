@@ -18,7 +18,7 @@ Add the library to your package manifest. While developing locally:
 Package {
     name: "my-app"
     deps: [
-        Dep { name: "sangue-kdl", source: .Path { path: "../sangue-kdl" } }
+        Dep { name: "sangue_kdl", source: .Path { path: "../sangue-kdl" } }
     ]
 }
 ```
@@ -26,7 +26,7 @@ Package {
 For a tagged Git release, use a Git source or:
 
 ```powershell
-blood pkg add github:dodyg/sangue-kdl@v0.1.0
+blood pkg add github:dodyg/sangue-kdl@v0.1.0 --name sangue_kdl
 ```
 
 The library lives in namespace `sangue.kdl`:
@@ -253,7 +253,7 @@ Current result on this machine: **338/338** (243 valid canonical comparisons, 95
 ├── kdl_tests.blood            20 library tests
 ├── kdl_bench_tests.blood      micro-benchmarks for `blood bench`
 ├── blood-lint.json            Blood lint configuration
-├── cli/                       command-line package (`sangue-kdl.cli`)
+├── cli/                       command-line package (`sangue_kdl.cli`)
 ├── examples/                  runnable quickstart example
 ├── scripts/                   official-suite runner and local verify gate
 ├── docs/design.md             architecture, benchmarks, suite notes

@@ -4,10 +4,10 @@ This file is the short instruction for coding agents that want to use `sangue-kd
 
 ## What you are working with
 
-- **Library package:** `sangue-kdl` at the repository root, namespace `sangue.kdl`.
+- **Library package:** `sangue_kdl` at the repository root, namespace `sangue.kdl`.
 - **Rust-free / dependency-free:** pure Blood, no FFI, no external packages, library `caps: []`.
-- **CLI member:** `cli/` (`sangue-kdl.cli`, entry `sangue.kdl.cli.main`), with Fs/Env/Stdio capabilities.
-- **Example member:** `examples/` (`sangue-kdl.examples`, entry `sangue.kdl.examples.main`).
+- **CLI member:** `cli/` (`sangue_kdl.cli`, entry `sangue.kdl.cli.main`), with Fs/Env/Stdio capabilities.
+- **Example member:** `examples/` (`sangue_kdl.examples`, entry `sangue.kdl.examples.main`).
 - **Workspace:** `workspace.blood` includes `.`, `cli`, and `examples`.
 
 The library is a complete KDL 2.0.0 parser and canonical writer. It passes all **338/338** official KDL compatibility cases.
@@ -20,7 +20,7 @@ In the consuming project's `package.blood`:
 Package {
     name: "my-app"
     deps: [
-        Dep { name: "sangue-kdl", source: .Path { path: "../sangue-kdl" } }
+        Dep { name: "sangue_kdl", source: .Path { path: "../sangue-kdl" } }
     ]
 }
 ```
@@ -28,7 +28,7 @@ Package {
 For a tagged Git dependency, use a tag or commit:
 
 ```powershell
-blood pkg add github:dodyg/sangue-kdl@v0.1.0
+blood pkg add github:dodyg/sangue-kdl@v0.1.0 --name sangue_kdl
 ```
 
 Do not grant filesystem, network, or other host capabilities for the library itself. Parsing and writing are pure. Only a CLI/example `main` that reads files or stdio needs `caps`.
