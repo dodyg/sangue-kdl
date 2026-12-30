@@ -44,7 +44,7 @@ gates:
   and more specific diagnostics. During integration it gained a
   `MAX_NESTING = 1024` guard so pathologically deep input fails cleanly.
 
-Interleaved benchmark runs on this machine (Blood 0.0.25, optimized builds;
+Interleaved benchmark runs on this machine (Blood 0.0.25 at swarm time; the selected build was re-verified on Blood 0.0.28, optimized builds;
 compact = 16,672,787 B / 426,042 nodes, full = 22,047,049 B / 675,736 nodes):
 
 | Workload | A check median | B check median | A parse ms/iter | B parse ms/iter | A write ms/iter | B write ms/iter |
@@ -71,7 +71,9 @@ Run-to-run variation was about ±5-10% for parse and ±5% for write. `parse_ns`
 includes releasing each iteration's AST; `write_ns` includes allocating the
 output string each iteration; both feed checksums to `std.u64.black_box`.
 `blood bench` microbenchmarks on the fixed sample took about 993 ns/iteration
-for parse and 1,116 ns/iteration for parse+roundtrip, with 11.2 MiB peak RSS.
+for parse and 1,116 ns/iteration for parse+roundtrip under Blood 0.0.25;
+under Blood 0.0.28 the same run took about 517 ns/iteration for parse and
+641 ns/iteration for parse+roundtrip, with 11.2 MiB peak RSS.
 
 ### Memory tradeoffs
 
@@ -142,7 +144,7 @@ The local suite runner verifies:
    diagnostic.
 3. Stdin works for both `canonical` and `check`.
 
-Result on this machine: **243/243 valid, 95/95 invalid, 338/338 total**.
+Result on this machine with Blood 0.0.28: **243/243 valid, 95/95 invalid, 338/338 total**.
 
 ### Suite observations
 
