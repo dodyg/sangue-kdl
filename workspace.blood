@@ -1,5 +1,5 @@
 /// The pure KDL library at the root, plus the CLI and runnable examples.
 Workspace {
     members: [".", "cli", "examples"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }

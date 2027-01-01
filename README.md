@@ -1,6 +1,6 @@
 # sangue-kdl
 
-A complete [KDL 2.0.0](https://kdl.dev/spec/) parser and canonical writer, written in [Blood](https://blood-lang.org) and verified with Blood 0.0.28.
+A complete [KDL 2.0.0](https://kdl.dev/spec/) parser and canonical writer, written in [Blood](https://blood-lang.org) and verified with Blood 0.0.29.
 
 `sangue-kdl` gives you a small, owned document tree, clear parse errors, a fast canonical writer, and a ready-to-use command-line tool. The library is pure Blood: no host capabilities, no FFI, and no external dependencies.
 
@@ -237,7 +237,7 @@ The official compatibility suite is not copied into this repository. Point the r
 pwsh -File scripts\run-official-suite.ps1 -Exe .\sangue-kdl.exe -SuiteDir C:\path\to\kdl\tests\test_cases
 ```
 
-Current result on this machine with Blood 0.0.28: **338/338** (243 valid canonical comparisons, 95 invalid documents rejected).
+Current result on this machine with Blood 0.0.29: **338/338** (243 valid canonical comparisons, 95 invalid documents rejected).
 
 ## Project layout
 
